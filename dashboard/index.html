@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network health</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div>
+    <p class="eyebrow">CHIP intrusion detection</p>
+    <h1>Network health</h1>
+    <p id="sub" class="sub">Waiting for the daemon.</p>
+  </div>
+  <div id="status-pill" class="pill">connecting</div>
+</header>
+<section id="callout" class="callout hidden"></section>
+<section id="stats" class="stats"></section>
+<main>
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Devices</h2>
+      <span id="dev-meta"></span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>State</th>
+            <th>IP</th>
+            <th>MAC</th>
+            <th>Vendor</th>
+            <th>Name</th>
+            <th>Services</th>
+            <th>Watch</th>
+            <th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody id="devices"></tbody>
+      </table>
+    </div>
+  </section>
+  <div class="side">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>History</h2>
+        <span id="hist-meta"></span>
+      </div>
+      <div id="history" class="scroll alerts"></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Alerts</h2>
+        <span id="alert-meta"></span>
+      </div>
+      <div id="alerts" class="scroll alerts"></div>
+    </section>
+  </div>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
