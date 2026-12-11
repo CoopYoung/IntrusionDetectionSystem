@@ -189,6 +189,55 @@ static void note_dns(struct ids_state *st, uint32_t src, const uint8_t *payload,
     ip_to_str(src, ips, sizeof(ips));
     snprintf(alert, sizeof(alert), "DNS query from %.63s for %.200s", ips, qname);
     alert_emit(st, ALERT_DNS_QUERY, src, alert, now);
+    if (name_is_wpad(qname)) {
+        snprintf(alert, sizeof(alert), "DNS query for wpad from %.63s", ips);
+        alert_emit(st, ALERT_WPAD, src, alert, now);
+    }
+    if (badname_match(st, qname)) {
+        snprintf(alert, sizeof(alert), "DNS query from %.63s for blocked name %.160s", ips, qname);
+        alert_emit(st, ALERT_BAD_DNS, src, alert, now);
+    }
+}
+
+static void note_cleartext(struct ids_state *st, uint32_t dst, uint16_t port, time_t now) {
+    const char *proto = NULL;
+    if (port == 21)
+        proto = "ftp";
+    else if (port == 23)
+        proto = "telnet";
+    else if (port == 80)
+        proto = "http";
+    if (!proto || !ip_is_host(dst))
+        return;
+    for (int i = 0; i < IDS_CLEAR_SLOTS; i++) {
+        struct clear_slot *c = &st->clear_seen[i];
+        if (c->used && c->ip == dst && c->port == port)
+            return;
+    }
+    struct clear_slot *slot = NULL;
+    for (int i = 0; i < IDS_CLEAR_SLOTS; i++) {
+        if (!st->clear_seen[i].used) {
+            slot = &st->clear_seen[i];
+            break;
+        }
+    }
+    if (!slot) {
+        if (!st->clear_full_warned) {
+            fprintf(stderr, "cleartext table full (%d)\n", IDS_CLEAR_SLOTS);
+            st->clear_full_warned = 1;
+        }
+        return;
+    }
+    slot->used = 1;
+    slot->ip = dst;
+    slot->port = port;
+    if (ids_in_learning(st, now))
+        return;
+    char ips[64];
+    char msg[160];
+    ip_to_str(dst, ips, sizeof(ips));
+    snprintf(msg, sizeof(msg), "Cleartext %s to %s:%u", proto, ips, (unsigned)port);
+    alert_emit(st, ALERT_CLEARTEXT, dst ^ port, msg, now);
 }
 
 void flow_handle(struct ids_state *st, const struct ip_view *ip, time_t now) {
@@ -228,6 +277,8 @@ void flow_handle(struct ids_state *st, const struct ip_view *ip, time_t now) {
     }
     st->stats.flow_packets++;
 
+    if (is_tcp && ((flags & 0x10) || payload_len > 0))
+        note_cleartext(st, ip->dst, dport, now);
     if (is_tcp && (flags & 0x12) == 0x02)
         note_syn(st, ip->src, ip->dst, dport, now);
     if (is_tcp && (flags & 0x12) == 0x12)

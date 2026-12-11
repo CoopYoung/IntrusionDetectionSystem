@@ -34,6 +34,11 @@ SRC := \
 	src/dhcp.c \
 	src/flow.c \
 	src/traffic_analysis.c \
+	src/presence.c \
+	src/ssdp.c \
+	src/notify.c \
+	src/ra.c \
+	src/names.c \
 	src/decode.c \
 	src/ring.c \
 	src/http.c \

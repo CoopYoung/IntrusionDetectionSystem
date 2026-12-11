@@ -10,7 +10,18 @@ const badTypes = new Set([
   "SYN_SCAN",
   "SYN_FLOOD",
   "PORT_SCAN",
-  "ANOMALY"
+  "ANOMALY",
+  "GATEWAY_DOWN",
+  "DEVICE_OFFLINE",
+  "IPV6_RA",
+  "NAME_REPLY",
+  "WPAD",
+  "DARK_PROBE",
+  "MAC_BURST",
+  "UPNP",
+  "BAD_DNS",
+  "CLEARTEXT",
+  "SERVICE_CONFLICT"
 ]);
 
 function esc(s) {
@@ -61,6 +72,10 @@ function renderStats(summary) {
     ["Packets", summary.packets, ""],
     ["Drops", summary.drops, summary.drops ? "bad" : ""]
   ];
+  if (summary.gateway_up === true)
+    tiles.splice(1, 0, ["Gateway", "up", "ok"]);
+  else if (summary.gateway_up === false)
+    tiles.splice(1, 0, ["Gateway", "down", "bad"]);
   document.getElementById("stats").innerHTML = tiles.map(([label, value, cls]) =>
     `<article class="stat ${cls}"><span>${esc(label)}</span><strong>${esc(value)}</strong></article>`
   ).join("");
@@ -71,22 +86,56 @@ function renderDevices(devices) {
   const rows = devices.devices || [];
   document.getElementById("dev-meta").textContent = rows.length + " known";
   if (!rows.length) {
-    body.innerHTML = `<tr><td class="empty" colspan="6">No devices yet.</td></tr>`;
+    body.innerHTML = `<tr><td class="empty" colspan="8">No devices yet.</td></tr>`;
     return;
   }
   body.innerHTML = rows.map((d) => {
     const mac = d.trusted_mac && d.trusted_mac !== d.mac
       ? `${d.mac} (trusted ${d.trusted_mac})`
       : (d.mac || "-");
+    const services = (d.services || []).map((s) => {
+      const port = s.port ? ":" + s.port : "";
+      return (s.name || s.type || "service") + port;
+    }).join(", ");
     return `<tr>
       <td class="${d.online ? "state-on" : "state-off"}">${d.online ? "online" : "offline"}</td>
       <td class="mono">${esc(d.ip)}</td>
       <td class="mono">${esc(mac)}</td>
       <td>${esc(d.vendor || "-")}</td>
       <td>${esc(d.hostname || "-")}</td>
+      <td class="services">${esc(services || "-")}</td>
+      <td><button class="watch ${d.watched ? "on" : ""}" data-ip="${esc(d.ip)}" data-watched="${d.watched ? "1" : "0"}">${d.watched ? "watched" : "watch"}</button></td>
       <td class="mono">${esc(ago(d.last_seen))}</td>
     </tr>`;
   }).join("");
+}
+
+function renderHistory(payload) {
+  const box = document.getElementById("history");
+  const rows = payload.events || [];
+  document.getElementById("hist-meta").textContent = rows.length ? "newest first" : "";
+  if (!rows.length) {
+    box.innerHTML = `<p class="empty">No presence changes yet.</p>`;
+    return;
+  }
+  box.innerHTML = rows.map((ev) => `<article class="alert">
+      <div class="kind">${esc(ev.kind)} <span class="alert-time">${esc(ago(ev.ts))}</span></div>
+      <p>${esc(ev.message)}</p>
+    </article>`).join("");
+}
+
+async function setWatch(ip, watched) {
+  const res = await fetch("/api/devices/watch?ip=" + encodeURIComponent(ip) + "&watched=" + (watched ? "1" : "0"), {
+    method: "POST",
+    headers: headers()
+  });
+  if (res.status === 401) {
+    document.getElementById("sub").textContent = "Set -T and open this page with ?token= to change watches.";
+    return;
+  }
+  if (!res.ok)
+    return;
+  tick();
 }
 
 function renderAlerts(payload) {
@@ -143,10 +192,11 @@ function setPill(summary, failed) {
 async function tick() {
   const sub = document.getElementById("sub");
   try {
-    const [summary, devices, alerts] = await Promise.all([
+    const [summary, devices, alerts, history] = await Promise.all([
       getJson("/api/summary"),
       getJson("/api/devices"),
-      getJson("/api/alerts?limit=40")
+      getJson("/api/alerts?limit=40"),
+      getJson("/api/history?limit=40")
     ]);
     const mirror = summary.mirror_iface ? " mirror " + summary.mirror_iface : "";
     sub.textContent = summary.iface + mirror + "  up " + summary.uptime_sec + "s";
@@ -154,6 +204,7 @@ async function tick() {
     renderStats(summary);
     renderDevices(devices);
     renderAlerts(alerts);
+    renderHistory(history);
     renderCallout(alerts);
   } catch (err) {
     setPill(null, err && err.message === "token" ? "token" : "offline");
@@ -163,6 +214,13 @@ async function tick() {
       sub.textContent = "The daemon did not answer.";
   }
 }
+
+document.getElementById("devices").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button.watch");
+  if (!btn)
+    return;
+  setWatch(btn.dataset.ip, btn.dataset.watched !== "1");
+});
 
 tick();
 setInterval(tick, 2000);

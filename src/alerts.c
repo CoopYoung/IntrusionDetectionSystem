@@ -55,5 +55,6 @@ int alert_emit(struct ids_state *st, int type, uint32_t key, const char *msg, ti
     fprintf(stderr, "[ALERT] %s: %s\n", name, msg);
     if (st->ring_on)
         ring_dump(st, name, ts);
+    notify_enqueue(st, name, msg, ts);
     return 1;
 }

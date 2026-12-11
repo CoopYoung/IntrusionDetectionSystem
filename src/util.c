@@ -306,7 +306,20 @@ const char *alert_type_name(int type) {
         "DNS_QUERY",
         "SYN_FLOOD",
         "PORT_SCAN",
-        "ANOMALY"
+        "ANOMALY",
+        "GATEWAY_DOWN",
+        "GATEWAY_UP",
+        "DEVICE_OFFLINE",
+        "DEVICE_ONLINE",
+        "IPV6_RA",
+        "NAME_REPLY",
+        "WPAD",
+        "DARK_PROBE",
+        "MAC_BURST",
+        "UPNP",
+        "BAD_DNS",
+        "CLEARTEXT",
+        "SERVICE_CONFLICT"
     };
     if (type < 0 || type >= ALERT_TYPE_COUNT)
         return "UNKNOWN";

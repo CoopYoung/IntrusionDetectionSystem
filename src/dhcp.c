@@ -50,6 +50,10 @@ int dhcp_parse(const uint8_t *p, size_t len, struct dhcp_msg *out) {
         } else if (code == 54 && opt_len == 4) {
             memcpy(&out->server_id, v, 4);
             out->have_server_id = 1;
+        } else if (code == 252 && opt_len > 0) {
+            size_t n = opt_len < sizeof(out->wpad) - 1 ? opt_len : sizeof(out->wpad) - 1;
+            memcpy(out->wpad, v, n);
+            out->wpad[n] = '\0';
         } else if (code == 12 && opt_len > 0) {
             char tmp[64];
             size_t n = opt_len < sizeof(tmp) - 1 ? opt_len : sizeof(tmp) - 1;
@@ -176,6 +180,16 @@ void dhcp_handle(struct ids_state *st, const uint8_t *eth_src,
             snprintf(alert, sizeof(alert), "New device %s at %s via DHCP",
                      server_ip_s, server_mac_s);
             alert_emit(st, ALERT_NEW_DEVICE, server_ip, alert, now);
+        }
+    }
+
+    if (msg.wpad[0] && (msg.msg_type == 2 || msg.msg_type == 5) && eth_src) {
+        int foreign = st->have_gateway_mac && !mac_equal(eth_src, st->gateway_mac);
+        int unknown = !st->have_gateway_mac && !ids_in_learning(st, now);
+        if (foreign || unknown) {
+            char alert[256];
+            snprintf(alert, sizeof(alert), "DHCP WPAD from %s url %.120s", server_mac_s, msg.wpad);
+            alert_emit(st, ALERT_WPAD, mac_key(eth_src), alert, now);
         }
     }
 }

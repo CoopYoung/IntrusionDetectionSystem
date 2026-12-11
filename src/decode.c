@@ -136,6 +136,11 @@ void ids_on_frame(struct ids_state *st, int linktype,
     if (frame_parse(linktype, frame, caplen, &fv) != 0)
         return;
 
+    if (fv.ethertype == 0x86dd) {
+        if (do_broadcast)
+            ra_handle(st, &fv, ts_sec);
+        return;
+    }
     if (fv.ethertype == 0x0806) {
         if (!do_broadcast)
             return;
@@ -153,6 +158,9 @@ void ids_on_frame(struct ids_state *st, int linktype,
         if (udp_parse(ip.l4, ip.l4_len, &udp) == 0) {
             int dhcp = udp.dport == 67 || udp.dport == 68 || udp.sport == 67 || udp.sport == 68;
             int mdns = udp.dport == 5353 || udp.sport == 5353;
+            int ssdp = udp.dport == 1900 || udp.sport == 1900;
+            int llmnr = udp.dport == 5355 || udp.sport == 5355;
+            int nbns = udp.dport == 137 || udp.sport == 137;
             if (dhcp) {
                 st->stats.dhcp_packets++;
                 dhcp_handle(st, fv.have_src ? fv.src : NULL, &ip, &udp, ts_sec);
@@ -160,6 +168,15 @@ void ids_on_frame(struct ids_state *st, int linktype,
                 st->stats.mdns_packets++;
                 mdns_handle(st, fv.have_src ? fv.src : NULL, ip.src,
                             udp.payload, udp.payload_len, ts_sec);
+            } else if (ssdp) {
+                ssdp_handle(st, fv.have_src ? fv.src : NULL, ip.src,
+                            udp.payload, udp.payload_len, ts_sec);
+            } else if (llmnr) {
+                names_handle(st, fv.have_src ? fv.src : NULL, ip.src,
+                             udp.payload, udp.payload_len, ts_sec, 0);
+            } else if (nbns) {
+                names_handle(st, fv.have_src ? fv.src : NULL, ip.src,
+                             udp.payload, udp.payload_len, ts_sec, 1);
             }
         }
     }

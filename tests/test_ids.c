@@ -1,11 +1,15 @@
 #include "ids.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_failed;
@@ -783,6 +787,539 @@ static void test_traffic_analysis(void) {
     ids_state_free(st);
 }
 
+static size_t put_dns_name(uint8_t *p, const char *dotted) {
+    size_t n = 0;
+    const char *s = dotted;
+    while (*s) {
+        const char *dot = strchr(s, '.');
+        size_t lab = dot ? (size_t)(dot - s) : strlen(s);
+        p[n++] = (uint8_t)lab;
+        memcpy(p + n, s, lab);
+        n += lab;
+        if (!dot)
+            break;
+        s = dot + 1;
+    }
+    p[n++] = 0;
+    return n;
+}
+
+static void test_sensor(void) {
+    struct ids_state *st = fresh();
+    uint8_t frame[1200];
+    uint8_t mac[6];
+    time_t now = 1700000000;
+    size_t n;
+    uint32_t gw = 0, devip = 0;
+    struct device *d;
+    int found;
+    CHECK(st != NULL);
+    parse_ip("10.9.0.1", &gw);
+    st->gateway_ip = gw;
+    parse_mac("02:00:00:00:00:11", mac);
+    memcpy(st->host_mac, mac, 6);
+    st->have_host_mac = 1;
+    CHECK(presence_build_probe(frame, sizeof(frame), mac, gw) == 42);
+    CHECK(frame[12] == 0x08 && frame[13] == 0x06);
+    CHECK(frame[21] == 1);
+    presence_tick(st, now);
+    presence_tick(st, now + IDS_ARP_PROBE_SEC);
+    CHECK(st->stats.alerts[ALERT_GATEWAY_DOWN] == 0);
+    presence_tick(st, now + 2 * IDS_ARP_PROBE_SEC);
+    CHECK(st->stats.alerts[ALERT_GATEWAY_DOWN] == 1);
+    CHECK(db_scalar(st, "SELECT COUNT(*) FROM events WHERE kind='gateway'") == 1);
+    n = build_arp(frame, 2, "02:00:00:00:00:01",
+                  "02:00:00:00:00:01", "10.9.0.1",
+                  "00:00:00:00:00:00", "0.0.0.0");
+    feed(st, frame, n, now + 61, 1, 0);
+    CHECK(st->stats.alerts[ALERT_GATEWAY_UP] == 1);
+    CHECK(st->gateway_down == 0);
+
+    parse_ip("10.9.0.50", &devip);
+    inventory_observe(st, devip, mac, "cam", now, NULL, NULL);
+    d = inventory_find(st, devip);
+    CHECK(d != NULL);
+    CHECK(inventory_set_watched(st, devip, 1) == 0);
+    d->seen_this_run = 0;
+    d->last_seen = now - 5000;
+    presence_tick(st, now);
+    CHECK(st->stats.alerts[ALERT_DEVICE_OFFLINE] == 0);
+    d->seen_this_run = 1;
+    presence_tick(st, now);
+    CHECK(st->stats.alerts[ALERT_DEVICE_OFFLINE] == 1);
+    inventory_observe(st, devip, mac, "cam", now, NULL, NULL);
+    CHECK(st->stats.alerts[ALERT_DEVICE_ONLINE] == 1);
+
+    st->learn_sec = 3600;
+    st->stats.start = now;
+    st->had_baseline = 0;
+    d->offline_alerted = 0;
+    d->last_seen = now - 5000;
+    d->seen_this_run = 1;
+    presence_tick(st, now);
+    CHECK(st->stats.alerts[ALERT_DEVICE_OFFLINE] == 1);
+
+    inventory_observe(st, devip, mac, "camera", now, NULL, NULL);
+    CHECK(db_scalar(st, "SELECT COUNT(*) FROM events WHERE kind='hostname'") == 1);
+    st->ndevices = 0;
+    memset(st->devices, 0, sizeof(st->devices));
+    CHECK(db_load_devices(st) == 0);
+    d = inventory_find(st, devip);
+    CHECK(d != NULL && d->watched == 1 && d->seen_this_run == 0);
+
+    {
+        uint8_t dns[256];
+        size_t o = 12;
+        size_t rdlen_at, rstart;
+        memset(dns, 0, sizeof(dns));
+        dns[7] = 2;
+        o += put_dns_name(dns + o, "_http._tcp.local");
+        dns[o++] = 0;
+        dns[o++] = 12;
+        dns[o++] = 0;
+        dns[o++] = 1;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 120;
+        rdlen_at = o;
+        o += 2;
+        rstart = o;
+        o += put_dns_name(dns + o, "Living._http._tcp.local");
+        dns[rdlen_at] = (uint8_t)((o - rstart) >> 8);
+        dns[rdlen_at + 1] = (uint8_t)((o - rstart) & 0xff);
+        o += put_dns_name(dns + o, "Living._http._tcp.local");
+        dns[o++] = 0;
+        dns[o++] = 33;
+        dns[o++] = 0;
+        dns[o++] = 1;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 120;
+        dns[o++] = 0;
+        dns[o++] = 7;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 0;
+        dns[o++] = 0x1f;
+        dns[o++] = 0x90;
+        dns[o++] = 0;
+        n = build_l4(frame, 17, "02:00:00:00:00:21", "01:00:5e:00:00:fb",
+                     "10.9.0.60", "224.0.0.251", 5353, 5353, 0, dns, o);
+        feed(st, frame, n, now, 1, 0);
+        found = 0;
+        for (int i = 0; i < IDS_MAX_SERVICES; i++) {
+            if (st->services[i].used && strcmp(st->services[i].name, "Living") == 0 &&
+                strcmp(st->services[i].stype, "_http._tcp") == 0 &&
+                st->services[i].port == 8080)
+                found = 1;
+        }
+        CHECK(found == 1);
+        parse_ip("10.9.0.60", &devip);
+        d = inventory_find(st, devip);
+        CHECK(d != NULL && d->hostname[0] == '\0');
+    }
+    {
+        const char *ssdp =
+            "NOTIFY * HTTP/1.1\r\n"
+            "NT: urn:schemas-upnp-org:device:MediaRenderer:1\r\n"
+            "USN: uuid:abc\r\n"
+            "SERVER: Linux UPnP/1.0 MyTV\r\n"
+            "FRIENDLYNAME: Living Room TV\r\n"
+            "\r\n";
+        n = build_l4(frame, 17, "02:00:00:00:00:22", "01:00:5e:7f:ff:fa",
+                     "10.9.0.70", "239.255.255.250", 1900, 1900, 0,
+                     (const uint8_t *)ssdp, strlen(ssdp));
+        feed(st, frame, n, now, 1, 0);
+        parse_ip("10.9.0.70", &devip);
+        d = inventory_find(st, devip);
+        CHECK(d != NULL && strcmp(d->hostname, "Living Room TV") == 0);
+        found = 0;
+        for (int i = 0; i < IDS_MAX_SERVICES; i++) {
+            if (st->services[i].used && st->services[i].ip == devip &&
+                strstr(st->services[i].stype, "MediaRenderer") != NULL &&
+                strcmp(st->services[i].name, "Living Room TV") == 0)
+                found = 1;
+        }
+        CHECK(found == 1);
+    }
+    {
+        struct buf resp;
+        parse_ip("10.9.0.50", &devip);
+        db_log_event(st, now - (IDS_EVENT_RETAIN_SEC + 10), devip, "offline", "old");
+        st->last_purge = 0;
+        db_maintenance(st, now);
+        CHECK(db_scalar(st, "SELECT COUNT(*) FROM events WHERE message='old'") == 0);
+        CHECK(buf_init(&resp, 4096) == 0);
+        CHECK(http_process(st, "GET /api/history?limit=20 HTTP/1.1\r\nHost: x\r\n\r\n", &resp) == 0);
+        CHECK(strstr(resp.data, "hostname") != NULL);
+        CHECK(strstr(resp.data, "Living") != NULL);
+        buf_clear(&resp);
+        CHECK(http_process(st,
+                           "POST /api/devices/watch?ip=10.9.0.50&watched=0 HTTP/1.1\r\nHost: x\r\n\r\n",
+                           &resp) == 0);
+        CHECK(strstr(resp.data, "401") != NULL);
+        snprintf(st->token, sizeof(st->token), "s3cret");
+        buf_clear(&resp);
+        CHECK(http_process(st,
+                           "POST /api/devices/watch?ip=10.9.0.50&watched=0 HTTP/1.1\r\nHost: x\r\n\r\n",
+                           &resp) == 0);
+        CHECK(strstr(resp.data, "401") != NULL);
+        buf_clear(&resp);
+        CHECK(http_process(st,
+                           "POST /api/devices/watch?ip=10.9.0.50&watched=0 HTTP/1.1\r\n"
+                           "Host: x\r\nX-Ids-Token: s3cret\r\n\r\n",
+                           &resp) == 0);
+        CHECK(strstr(resp.data, "\"watched\":false") != NULL);
+        d = inventory_find(st, devip);
+        CHECK(d != NULL && d->watched == 0);
+        st->gateway_down = 1;
+        buf_clear(&resp);
+        CHECK(http_process(st,
+                           "GET /metrics HTTP/1.1\r\nHost: x\r\nX-Ids-Token: s3cret\r\n\r\n",
+                           &resp) == 0);
+        CHECK(strstr(resp.data, "ids_gateway_up 0") != NULL);
+        CHECK(strstr(resp.data, "ids_notify_failures_total") != NULL);
+        CHECK(strstr(resp.data, "ids_device_up{") == NULL);
+        buf_free(&resp);
+        st->token[0] = '\0';
+    }
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        socklen_t alen = sizeof(addr);
+        char url[80];
+        pid_t kid;
+        int status = 1;
+        CHECK(lfd >= 0);
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7f000001);
+        CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        CHECK(listen(lfd, 1) == 0);
+        CHECK(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0);
+        snprintf(url, sizeof(url), "http://127.0.0.1:%u/ids", (unsigned)ntohs(addr.sin_port));
+        CHECK(notify_set_url(st, url) == 0);
+        CHECK(notify_set_url(st, "https://127.0.0.1/ids") != 0);
+        CHECK(st->notify_on == 1);
+        kid = fork();
+        CHECK(kid >= 0);
+        if (kid == 0) {
+            char got[1024];
+            int cfd = accept(lfd, NULL, NULL);
+            ssize_t nread;
+            const char *ok = "HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            if (cfd < 0)
+                _exit(2);
+            nread = recv(cfd, got, sizeof(got) - 1, 0);
+            if (nread <= 0)
+                _exit(3);
+            got[nread] = '\0';
+            if (!strstr(got, "POST /ids") || !strstr(got, "probe down") || !strstr(got, "GATEWAY_DOWN"))
+                _exit(4);
+            send(cfd, ok, strlen(ok), MSG_NOSIGNAL);
+            close(cfd);
+            _exit(0);
+        }
+        alert_emit(st, ALERT_GATEWAY_DOWN, gw, "probe down", now);
+        notify_drain(st);
+        CHECK(waitpid(kid, &status, 0) == kid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(st->notify_failures == 0);
+        close(lfd);
+    }
+    ids_state_free(st);
+}
+
+static size_t add_dhcp_url(uint8_t *out, size_t n, const char *url) {
+    size_t ulen = strlen(url);
+    if (n == 0 || out[n - 1] != 255 || ulen > 200)
+        return n;
+    n--;
+    out[n++] = 252;
+    out[n++] = (uint8_t)ulen;
+    memcpy(out + n, url, ulen);
+    n += ulen;
+    out[n++] = 255;
+    return n;
+}
+
+static size_t build_ra(uint8_t *b, const char *mac) {
+    size_t n = eth_hdr(b, "33:33:00:00:00:01", mac, 0x86dd);
+    uint8_t *p = b + n;
+    memset(p, 0, 56);
+    p[0] = 0x60;
+    p[5] = 16;
+    p[6] = 58;
+    p[7] = 255;
+    p[8] = 0xfe;
+    p[9] = 0x80;
+    p[40] = 134;
+    p[44] = 64;
+    return n + 56;
+}
+
+static size_t dns_question(uint8_t *b, const char *name, int response) {
+    size_t n;
+    memset(b, 0, 64);
+    if (response)
+        b[2] = 0x84;
+    b[5] = 1;
+    n = 12 + put_dns_name(b + 12, name);
+    b[n++] = 0;
+    b[n++] = 1;
+    b[n++] = 0;
+    b[n++] = 1;
+    return n;
+}
+
+static size_t nbns_question(uint8_t *b, const char *name, int response) {
+    char raw[16];
+    size_t nlen = strlen(name);
+    memset(b, 0, 64);
+    if (response)
+        b[2] = 0x84;
+    b[5] = 1;
+    memset(raw, ' ', sizeof(raw));
+    if (nlen > 15)
+        nlen = 15;
+    memcpy(raw, name, nlen);
+    b[12] = 32;
+    for (int i = 0; i < 16; i++) {
+        b[13 + 2 * i] = (uint8_t)('A' + ((raw[i] >> 4) & 0x0f));
+        b[14 + 2 * i] = (uint8_t)('A' + (raw[i] & 0x0f));
+    }
+    b[45] = 0;
+    return 50;
+}
+
+static void test_lan_watch(void) {
+    struct ids_state *st = fresh();
+    uint8_t frame[1600];
+    uint8_t dns[256];
+    uint8_t dhcp[512];
+    uint8_t mac[6];
+    time_t now = 1700001000;
+    size_t n, dn;
+    uint32_t ip1 = 0, ip2 = 0;
+    int kept = 0;
+    char path[128];
+    const char *ssdp =
+        "NOTIFY * HTTP/1.1\r\n"
+        "NT: urn:schemas-upnp-org:service:WANIPConnection:1\r\n"
+        "USN: uuid:map\r\n"
+        "\r\n";
+    CHECK(st != NULL);
+
+    n = build_ra(frame, "02:11:00:00:00:01");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_IPV6_RA] == 1);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_IPV6_RA] == 1);
+    n = build_ra(frame, "02:11:00:00:00:02");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_IPV6_RA] == 2);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    st->learn_sec = 3600;
+    st->stats.start = now;
+    n = build_ra(frame, "02:11:00:00:00:03");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_IPV6_RA] == 0);
+    n = build_ra(frame, "02:11:00:00:00:04");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_IPV6_RA] == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    dn = dns_question(dns, "printer.local", 0);
+    n = build_l4(frame, 17, "02:12:00:00:00:01", "ff:ff:ff:ff:ff:ff",
+                 "10.71.0.2", "224.0.0.252", 5355, 5355, 0, dns, dn);
+    feed(st, frame, n, now, 1, 0);
+    dn = dns_question(dns, "printer.local", 1);
+    n = build_l4(frame, 17, "02:12:00:00:00:01", "ff:ff:ff:ff:ff:ff",
+                 "10.71.0.2", "224.0.0.252", 5355, 5355, 0, dns, dn);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_NAME_REPLY] == 0);
+    n = build_l4(frame, 17, "02:12:00:00:00:02", "ff:ff:ff:ff:ff:ff",
+                 "10.71.0.3", "224.0.0.252", 5355, 5355, 0, dns, dn);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_NAME_REPLY] == 1);
+    dn = dns_question(dns, "files.local", 1);
+    n = build_l4(frame, 17, "02:12:00:00:00:09", "ff:ff:ff:ff:ff:ff",
+                 "10.71.0.9", "224.0.0.252", 5355, 5355, 0, dns, dn);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_NAME_REPLY] == 2);
+    dn = nbns_question(dns, "WPAD", 1);
+    n = build_l4(frame, 17, "02:12:00:00:00:08", "ff:ff:ff:ff:ff:ff",
+                 "10.71.0.8", "255.255.255.255", 137, 137, 0, dns, dn);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_NAME_REPLY] == 3);
+    CHECK(st->stats.alerts[ALERT_WPAD] == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    st->learn_sec = 3600;
+    st->stats.start = now;
+    parse_mac("aa:bb:cc:dd:ee:01", st->gateway_mac);
+    st->have_gateway_mac = 1;
+    dn = build_dhcp(dhcp, 2, "10:20:30:40:50:60", "10.72.0.20", NULL, "10.72.0.1", NULL);
+    dn = add_dhcp_url(dhcp, dn, "http://10.72.0.1/wpad.dat");
+    n = build_l4(frame, 17, "aa:bb:cc:dd:ee:01", "ff:ff:ff:ff:ff:ff",
+                 "10.72.0.1", "255.255.255.255", 67, 68, 0, dhcp, dn);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_WPAD] == 0);
+    dn = build_dhcp(dhcp, 2, "10:20:30:40:50:61", "10.72.0.21", NULL, "10.72.0.9", NULL);
+    dn = add_dhcp_url(dhcp, dn, "http://10.72.0.9/wpad.dat");
+    n = build_l4(frame, 17, "11:22:33:44:55:66", "ff:ff:ff:ff:ff:ff",
+                 "10.72.0.9", "255.255.255.255", 67, 68, 0, dhcp, dn);
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_WPAD] == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    parse_ip("10.73.0.1", &st->gateway_ip);
+    parse_mac("aa:bb:cc:00:00:01", st->gateway_mac);
+    st->have_gateway_mac = 1;
+    n = build_arp(frame, 1, "aa:bb:cc:00:00:01",
+                  "aa:bb:cc:00:00:01", "10.73.0.1",
+                  "00:00:00:00:00:00", "10.73.0.40");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_DARK_PROBE] == 0);
+    n = build_arp(frame, 1, "aa:bb:cc:00:00:02",
+                  "aa:bb:cc:00:00:02", "10.73.0.2",
+                  "00:00:00:00:00:00", "10.73.0.40");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_DARK_PROBE] == 1);
+    n = build_arp(frame, 1, "aa:bb:cc:00:00:09",
+                  "aa:bb:cc:00:00:09", "10.73.0.9",
+                  "00:00:00:00:00:00", "10.73.0.2");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_DARK_PROBE] == 1);
+    parse_ip("10.73.0.99", &st->dark_ip);
+    st->have_dark = 1;
+    n = build_arp(frame, 1, "aa:bb:cc:00:00:01",
+                  "aa:bb:cc:00:00:01", "10.73.0.1",
+                  "00:00:00:00:00:00", "10.73.0.99");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_DARK_PROBE] == 2);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    for (int i = 1; i <= 4; i++) {
+        char macs[20], ips[32];
+        snprintf(macs, sizeof(macs), "02:14:00:00:00:%02x", i);
+        snprintf(ips, sizeof(ips), "10.74.0.%d", i);
+        n = build_arp(frame, 2, macs, macs, ips, "00:00:00:00:00:00", "10.74.0.200");
+        feed(st, frame, n, now, 1, 0);
+    }
+    CHECK(st->stats.alerts[ALERT_MAC_BURST] == 0);
+    n = build_arp(frame, 2, "02:14:00:00:00:05", "02:14:00:00:00:05", "10.74.0.5",
+                  "00:00:00:00:00:00", "10.74.0.200");
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_MAC_BURST] == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    n = build_l4(frame, 17, "02:15:00:00:00:01", "01:00:5e:7f:ff:fa",
+                 "10.75.0.8", "239.255.255.250", 1900, 1900, 0,
+                 (const uint8_t *)ssdp, strlen(ssdp));
+    feed(st, frame, n, now, 1, 0);
+    CHECK(st->stats.alerts[ALERT_UPNP] == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    st->learn_sec = 3600;
+    st->stats.start = now;
+    parse_mac("02:16:00:00:00:01", mac);
+    parse_ip("10.76.0.10", &ip1);
+    parse_ip("10.76.0.11", &ip2);
+    CHECK(inventory_add_service(st, ip1, mac, "Living", "_http._tcp", 80, now, 1) == 1);
+    parse_mac("02:16:00:00:00:02", mac);
+    CHECK(inventory_add_service(st, ip2, mac, "Living", "_http._tcp", 80, now, 1) == -1);
+    CHECK(st->stats.alerts[ALERT_SERVICE_CONFLICT] == 1);
+    CHECK(st->stats.alerts[ALERT_NEW_DEVICE] == 0);
+    for (int i = 0; i < IDS_MAX_SERVICES; i++) {
+        if (st->services[i].used && st->services[i].ip == ip1 &&
+            strcmp(st->services[i].name, "Living") == 0)
+            kept = 1;
+        if (st->services[i].used && st->services[i].ip == ip2)
+            CHECK(0);
+    }
+    CHECK(kept == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    snprintf(path, sizeof(path), "/tmp/ids-bad-%d.txt", (int)getpid());
+    {
+        FILE *f = fopen(path, "w");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("# comment\n\nevil.example\n", f);
+            fclose(f);
+        }
+    }
+    CHECK(badname_load(st, path) == 0);
+    CHECK(badname_load(st, "/tmp/ids-bad-missing-no-such") != 0);
+    CHECK(st->nbad_names == 1);
+    dn = dns_question(dns, "host.evil.example", 0);
+    n = build_l4(frame, 17, "02:17:00:00:00:01", "02:17:00:00:00:02",
+                 "10.77.0.2", "10.77.0.1", 12000, 53, 0, dns, dn);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_BAD_DNS] == 1);
+    dn = dns_question(dns, "notevil.example", 0);
+    n = build_l4(frame, 17, "02:17:00:00:00:01", "02:17:00:00:00:02",
+                 "10.77.0.2", "10.77.0.1", 12001, 53, 0, dns, dn);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_BAD_DNS] == 1);
+    dn = dns_question(dns, "wpad.lan", 0);
+    n = build_l4(frame, 17, "02:17:00:00:00:01", "02:17:00:00:00:02",
+                 "10.77.0.2", "10.77.0.1", 12002, 53, 0, dns, dn);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_WPAD] == 1);
+    unlink(path);
+
+    n = build_l4(frame, 6, "02:17:00:00:00:03", "02:17:00:00:00:04",
+                 "10.77.0.3", "10.77.0.40", 40000, 23, 0x02, NULL, 0);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_CLEARTEXT] == 0);
+    n = build_l4(frame, 6, "02:17:00:00:00:03", "02:17:00:00:00:04",
+                 "10.77.0.3", "10.77.0.40", 40000, 23, 0x10, NULL, 0);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_CLEARTEXT] == 1);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_CLEARTEXT] == 1);
+    n = build_l4(frame, 6, "02:17:00:00:00:03", "02:17:00:00:00:05",
+                 "10.77.0.3", "10.77.0.41", 40000, 80, 0x10, NULL, 0);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_CLEARTEXT] == 2);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    st->learn_sec = 3600;
+    st->stats.start = now;
+    n = build_l4(frame, 6, "02:18:00:00:00:01", "02:18:00:00:00:02",
+                 "10.78.0.2", "10.78.0.3", 41000, 21, 0x10, NULL, 0);
+    feed(st, frame, n, now, 0, 1);
+    CHECK(st->stats.alerts[ALERT_CLEARTEXT] == 0);
+    st->learn_sec = 0;
+    feed(st, frame, n, now + 10, 0, 1);
+    CHECK(st->stats.alerts[ALERT_CLEARTEXT] == 0);
+    ids_state_free(st);
+}
+
 int main(void) {
     test_oui_and_names();
     test_learning_and_conflict();
@@ -795,6 +1332,8 @@ int main(void) {
     test_cli_devices();
     test_sll_and_mismatch();
     test_traffic_analysis();
+    test_sensor();
+    test_lan_watch();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

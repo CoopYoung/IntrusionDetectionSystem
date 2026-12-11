@@ -32,6 +32,8 @@
             <th>MAC</th>
             <th>Vendor</th>
             <th>Name</th>
+            <th>Services</th>
+            <th>Watch</th>
             <th>Last seen</th>
           </tr>
         </thead>
@@ -39,13 +41,22 @@
       </table>
     </div>
   </section>
-  <section class="panel">
-    <div class="panel-head">
-      <h2>Alerts</h2>
-      <span id="alert-meta"></span>
-    </div>
-    <div id="alerts" class="scroll alerts"></div>
-  </section>
+  <div class="side">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>History</h2>
+        <span id="hist-meta"></span>
+      </div>
+      <div id="history" class="scroll alerts"></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Alerts</h2>
+        <span id="alert-meta"></span>
+      </div>
+      <div id="alerts" class="scroll alerts"></div>
+    </section>
+  </div>
 </main>
 <script src="app.js"></script>
 </body>

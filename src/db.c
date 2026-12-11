@@ -70,7 +70,24 @@ int db_open(struct ids_state *st) {
         "  hostname TEXT,"
         "  vendor TEXT,"
         "  first_seen INTEGER,"
-        "  last_seen INTEGER"
+        "  last_seen INTEGER,"
+        "  watched INTEGER NOT NULL DEFAULT 0"
+        ");"
+        "CREATE TABLE IF NOT EXISTS events ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  ts INTEGER NOT NULL,"
+        "  ip TEXT,"
+        "  kind TEXT,"
+        "  message TEXT"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);"
+        "CREATE TABLE IF NOT EXISTS services ("
+        "  ip TEXT NOT NULL,"
+        "  name TEXT NOT NULL,"
+        "  stype TEXT NOT NULL,"
+        "  port INTEGER NOT NULL,"
+        "  last_seen INTEGER NOT NULL,"
+        "  PRIMARY KEY (ip, name, stype)"
         ");"
         "CREATE TABLE IF NOT EXISTS flows ("
         "  src_ip TEXT NOT NULL,"
@@ -93,16 +110,25 @@ int db_open(struct ids_state *st) {
         "CREATE INDEX IF NOT EXISTS idx_dns_ts ON dns_queries(ts);";
     if (exec_sql(st->db, schema) != 0)
         return -1;
+    /* Databases created before the watch column still need it. Duplicate-column
+       errors on a fresh schema are ignored. */
+    {
+        char *alter_err = NULL;
+        if (sqlite3_exec(st->db,
+                         "ALTER TABLE devices ADD COLUMN watched INTEGER NOT NULL DEFAULT 0;",
+                         NULL, NULL, &alter_err) != SQLITE_OK)
+            sqlite3_free(alter_err);
+    }
 
     const char *packet_sql =
         "INSERT INTO packets (ts, op, spa, sha, tpa, tha) VALUES (?,?,?,?,?,?);";
     const char *alert_sql =
         "INSERT INTO alerts (ts, type, message) VALUES (?,?,?);";
     const char *upd_dev =
-        "UPDATE devices SET mac=?, trusted_mac=?, hostname=?, vendor=?, last_seen=? WHERE ip=?;";
+        "UPDATE devices SET mac=?, trusted_mac=?, hostname=?, vendor=?, last_seen=?, watched=? WHERE ip=?;";
     const char *ins_dev =
-        "INSERT INTO devices (ip, mac, trusted_mac, hostname, vendor, first_seen, last_seen)"
-        " VALUES (?,?,?,?,?,?,?);";
+        "INSERT INTO devices (ip, mac, trusted_mac, hostname, vendor, first_seen, last_seen, watched)"
+        " VALUES (?,?,?,?,?,?,?,?);";
     const char *upd_flow =
         "UPDATE flows SET bytes=?, packets=?, last_seen=? "
         "WHERE src_ip=? AND dst_ip=? AND src_port=? AND dst_port=? AND proto=?;";
@@ -190,7 +216,8 @@ int db_save_device(struct ids_state *st, const struct device *d) {
     bind_text(upd, 3, d->hostname);
     bind_text(upd, 4, d->vendor);
     sqlite3_bind_int64(upd, 5, (sqlite3_int64)d->last_seen);
-    bind_text(upd, 6, ipbuf);
+    sqlite3_bind_int(upd, 6, d->watched ? 1 : 0);
+    bind_text(upd, 7, ipbuf);
     if (sqlite3_step(upd) != SQLITE_DONE) {
         fprintf(stderr, "device update: %s\n", sqlite3_errmsg(st->db));
         return -1;
@@ -208,6 +235,7 @@ int db_save_device(struct ids_state *st, const struct device *d) {
     bind_text(ins, 5, d->vendor);
     sqlite3_bind_int64(ins, 6, (sqlite3_int64)d->first_seen);
     sqlite3_bind_int64(ins, 7, (sqlite3_int64)d->last_seen);
+    sqlite3_bind_int(ins, 8, d->watched ? 1 : 0);
     if (sqlite3_step(ins) != SQLITE_DONE) {
         fprintf(stderr, "device insert: %s\n", sqlite3_errmsg(st->db));
         return -1;
@@ -217,7 +245,7 @@ int db_save_device(struct ids_state *st, const struct device *d) {
 
 int db_load_devices(struct ids_state *st) {
     const char *sql =
-        "SELECT ip, mac, trusted_mac, hostname, vendor, first_seen, last_seen "
+        "SELECT ip, mac, trusted_mac, hostname, vendor, first_seen, last_seen, watched "
         "FROM devices ORDER BY last_seen;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(st->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -254,6 +282,7 @@ int db_load_devices(struct ids_state *st) {
         ids_copy_name(d->vendor, sizeof(d->vendor), vendor);
         d->first_seen = (time_t)sqlite3_column_int64(stmt, 5);
         d->last_seen = (time_t)sqlite3_column_int64(stmt, 6);
+        d->watched = sqlite3_column_int(stmt, 7) ? 1 : 0;
         d->last_saved = d->last_seen;
         st->ndevices++;
 
@@ -263,10 +292,33 @@ int db_load_devices(struct ids_state *st) {
         }
     }
     sqlite3_finalize(stmt);
+    stmt = NULL;
     if (rc != SQLITE_DONE && rc != SQLITE_ROW)
         return -1;
     if (st->ndevices > 0)
         st->had_baseline = 1;
+    {
+        const char *svc_sql = "SELECT ip, name, stype, port, last_seen FROM services;";
+        if (sqlite3_prepare_v2(st->db, svc_sql, -1, &stmt, NULL) != SQLITE_OK) {
+            fprintf(stderr, "service load: %s\n", sqlite3_errmsg(st->db));
+            return -1;
+        }
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const char *ip_s = (const char *)sqlite3_column_text(stmt, 0);
+            const char *name = (const char *)sqlite3_column_text(stmt, 1);
+            const char *stype = (const char *)sqlite3_column_text(stmt, 2);
+            unsigned port = (unsigned)sqlite3_column_int(stmt, 3);
+            time_t seen = (time_t)sqlite3_column_int64(stmt, 4);
+            uint32_t ip = 0;
+            if (!ip_s || !parse_ip(ip_s, &ip))
+                continue;
+            inventory_add_service(st, ip, NULL, name ? name : "", stype ? stype : "",
+                                  port, seen, 0);
+        }
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE && rc != SQLITE_ROW)
+            return -1;
+    }
     return 0;
 }
 
@@ -282,6 +334,62 @@ void db_log_dns(struct ids_state *st, time_t ts, uint32_t src, const char *qname
     bind_text(st->ins_dns, 3, qname);
     if (sqlite3_step(st->ins_dns) != SQLITE_DONE)
         fprintf(stderr, "dns insert: %s\n", sqlite3_errmsg(st->db));
+}
+
+void db_log_event(struct ids_state *st, time_t ts, uint32_t ip, const char *kind, const char *message) {
+    char ips[64];
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "INSERT INTO events (ts, ip, kind, message) VALUES (?,?,?,?);";
+    if (!st || !st->db)
+        return;
+    ip_to_str(ip, ips, sizeof(ips));
+    if (sqlite3_prepare_v2(st->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "event prepare: %s\n", sqlite3_errmsg(st->db));
+        return;
+    }
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)ts);
+    bind_text(stmt, 2, ips);
+    bind_text(stmt, 3, kind);
+    bind_text(stmt, 4, message);
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        fprintf(stderr, "event insert: %s\n", sqlite3_errmsg(st->db));
+    sqlite3_finalize(stmt);
+}
+
+void db_save_service(struct ids_state *st, const struct service_rec *svc) {
+    char ips[64];
+    sqlite3_stmt *stmt = NULL;
+    const char *upd =
+        "UPDATE services SET port=?, last_seen=? WHERE ip=? AND name=? AND stype=?;";
+    const char *ins =
+        "INSERT INTO services (ip, name, stype, port, last_seen) VALUES (?,?,?,?,?);";
+    if (!st || !st->db || !svc)
+        return;
+    ip_to_str(svc->ip, ips, sizeof(ips));
+    if (sqlite3_prepare_v2(st->db, upd, -1, &stmt, NULL) != SQLITE_OK)
+        return;
+    sqlite3_bind_int(stmt, 1, svc->port);
+    sqlite3_bind_int64(stmt, 2, (sqlite3_int64)svc->last_seen);
+    bind_text(stmt, 3, ips);
+    bind_text(stmt, 4, svc->name);
+    bind_text(stmt, 5, svc->stype);
+    sqlite3_step(stmt);
+    if (sqlite3_changes(st->db) > 0) {
+        sqlite3_finalize(stmt);
+        return;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (sqlite3_prepare_v2(st->db, ins, -1, &stmt, NULL) != SQLITE_OK)
+        return;
+    bind_text(stmt, 1, ips);
+    bind_text(stmt, 2, svc->name);
+    bind_text(stmt, 3, svc->stype);
+    sqlite3_bind_int(stmt, 4, svc->port);
+    sqlite3_bind_int64(stmt, 5, (sqlite3_int64)svc->last_seen);
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        fprintf(stderr, "service insert: %s\n", sqlite3_errmsg(st->db));
+    sqlite3_finalize(stmt);
 }
 
 static void purge_table(struct ids_state *st, const char *table, int retain_sec,
@@ -312,6 +420,7 @@ void db_maintenance(struct ids_state *st, time_t now) {
         snprintf(sql, sizeof(sql), "DELETE FROM flows WHERE last_seen < %lld;",
                  (long long)(now - IDS_FLOW_RETAIN_SEC));
         sqlite3_exec(st->db, sql, NULL, NULL, NULL);
+        purge_table(st, "events", IDS_EVENT_RETAIN_SEC, IDS_EVENT_MAX_ROWS, now);
         st->last_purge = now;
     }
     int ckpt_due = (st->last_checkpoint == 0) ||

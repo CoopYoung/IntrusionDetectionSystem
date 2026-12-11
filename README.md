@@ -48,6 +48,8 @@ Logs go to stderr, so `journalctl -u ids` shows alerts and a one-minute heartbea
 ```text
 idsd [options]
 idsd devices [-d dbpath]
+idsd watch [-d dbpath] ip
+idsd unwatch [-d dbpath] ip
 ```
 
 | Flag | Meaning |
@@ -63,6 +65,9 @@ idsd devices [-d dbpath]
 | `-T token` | Require `X-Ids-Token` or `Authorization: Bearer` on `/api` and `/metrics` |
 | `-w dir` | Dashboard files |
 | `-r dir` | Directory for alert pcap rings |
+| `-N url` | POST each alert as JSON to `http://host:port/path` |
+| `-D ip` | Dark address. Any ARP who-has for it alerts |
+| `-B path` | DNS names to alert on, one per line |
 
 `idsd devices` prints IP, MAC, vendor, hostname, first seen, last seen, and online or offline (offline after 5 minutes of silence). A loaded database is the baseline: a restart does not re-learn an attacker, and a new IP alerts immediately. MAC conflicts alert even during the first learn window. The trusted MAC stays put when a second MAC shows up.
 
@@ -83,6 +88,33 @@ Open `http://<chip>:8080/` for the dashboard. If you set `-T`, open `http://<chi
 - `SYN_FLOOD` — a TCP flow of SYN packets faster than 100 per second
 - `PORT_SCAN` — a TCP flow of small packets (under 100 bytes) faster than 50 per second
 - `ANOMALY` — packet size, packet rate, or byte rate is far from the first 30 quiet TCP samples on the mirror path
+- `GATEWAY_DOWN` / `GATEWAY_UP` — the gateway IP from `-G` missed two ARP probes, or answered again
+- `DEVICE_OFFLINE` / `DEVICE_ONLINE` — a device marked with `idsd watch` went quiet for 15 minutes, or was seen again
+- `IPV6_RA` — an IPv6 router advertisement from a new MAC, or a second router during learning
+- `NAME_REPLY` — an LLMNR or NetBIOS reply with no recent question, or a second host answering the same name
+- `WPAD` — DHCP option 252 from a server that is not the gateway, or a lookup/answer for the name `wpad`
+- `DARK_PROBE` — ARP who-has for `-D`, or for an address that has never been in the inventory (the gateway is ignored)
+- `MAC_BURST` — five or more new locally administered MACs in a minute
+- `UPNP` — an SSDP announcement offering WAN port mapping
+- `BAD_DNS` — a DNS question on the mirror path matches `-B`
+- `CLEARTEXT` — a new host is reached on ftp, telnet, or http after the learn window (mirror path)
+- `SERVICE_CONFLICT` — a second host announces an mDNS or SSDP name already bound to someone else
+
+mDNS service records (`PTR` and `SRV`) and SSDP announcements (UDP 1900) are stored on the device as a short service list. Hostnames still ignore names that start with `_`. The dashboard and `GET /api/devices` show those services. `GET /api/history` lists presence, hostname, and service changes for seven days.
+
+`-N` posts `{"type","message","ts"}` to a plain HTTP endpoint. Run ntfy or a Home Assistant webhook on the machine that scrapes Grafana, and point `-N` at that host's IPv4 address. The CHIP does not speak TLS. A full queue or a refused connection is logged once and capture continues.
+
+```sh
+idsd -i wlan0 -G 192.168.1.1 -N http://192.168.1.10:8081/ids
+```
+
+On the Grafana host, ntfy can take that post:
+
+```sh
+docker run -p 8081:80 binwiederhier/ntfy serve
+```
+
+Publish to a topic by using the topic as the path, for example `http://192.168.1.10:8081/ids`.
 
 The mirror path stores header-only flows (addresses, ports, protocol, bytes, timestamps), not payloads. Each alert also writes a few seconds of frames from a fixed RAM ring to `/var/lib/ids/rings/`. The directory keeps a capped number of those files.
 
@@ -109,4 +141,4 @@ scrape_configs:
     metrics_path: /metrics
 ```
 
-Useful series: `ids_up`, `ids_devices`, `ids_devices_online`, `ids_packets_total`, `ids_pcap_drops_total`, `ids_learning`, and `ids_alerts_total` labeled by `type`.
+Useful series: `ids_up`, `ids_devices`, `ids_devices_online`, `ids_packets_total`, `ids_pcap_drops_total`, `ids_learning`, `ids_alerts_total` labeled by `type`, `ids_gateway_up` when `-G` is set, `ids_device_up` for watched devices, and `ids_notify_failures_total`.

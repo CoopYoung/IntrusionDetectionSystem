@@ -54,6 +54,24 @@
 #define IDS_DEFAULT_BIND "0.0.0.0"
 #define IDS_DEFAULT_RING "/var/lib/ids/rings"
 
+#define IDS_ARP_PROBE_SEC 30
+#define IDS_GATEWAY_MISS_MAX 2
+#define IDS_WATCH_QUIET_SEC 900
+#define IDS_EVENT_RETAIN_SEC 604800
+#define IDS_EVENT_MAX_ROWS 5000
+#define IDS_MAX_SERVICES 256
+#define IDS_SERVICES_PER_DEVICE 8
+#define IDS_NOTIFY_QUEUE 16
+#define IDS_NAME_SLOTS 64
+#define IDS_NAME_WINDOW_SEC 5
+#define IDS_RA_ROUTERS 8
+#define IDS_LOCAL_SLOTS 16
+#define IDS_LOCAL_WINDOW_SEC 60
+#define IDS_LOCAL_BURST 5
+#define IDS_CLEAR_SLOTS 64
+#define IDS_BAD_NAMES 128
+#define IDS_BAD_NAME_LEN 64
+
 enum {
     ALERT_MAC_CONFLICT = 0,
     ALERT_NEW_DEVICE,
@@ -69,6 +87,19 @@ enum {
     ALERT_SYN_FLOOD,
     ALERT_PORT_SCAN,
     ALERT_ANOMALY,
+    ALERT_GATEWAY_DOWN,
+    ALERT_GATEWAY_UP,
+    ALERT_DEVICE_OFFLINE,
+    ALERT_DEVICE_ONLINE,
+    ALERT_IPV6_RA,
+    ALERT_NAME_REPLY,
+    ALERT_WPAD,
+    ALERT_DARK_PROBE,
+    ALERT_MAC_BURST,
+    ALERT_UPNP,
+    ALERT_BAD_DNS,
+    ALERT_CLEARTEXT,
+    ALERT_SERVICE_CONFLICT,
     ALERT_TYPE_COUNT
 };
 
@@ -89,6 +120,25 @@ struct device {
     time_t first_seen;
     time_t last_seen;
     time_t last_saved;
+    int used;
+    int watched;
+    int seen_this_run;
+    int offline_alerted;
+};
+
+struct service_rec {
+    uint32_t ip;
+    char name[48];
+    char stype[64];
+    uint16_t port;
+    time_t last_seen;
+    int used;
+};
+
+struct notify_job {
+    char type[32];
+    char message[192];
+    time_t ts;
     int used;
 };
 
@@ -236,6 +286,32 @@ struct dhcp_msg {
     int have_requested;
     int have_server_id;
     char hostname[64];
+    char wpad[96];
+};
+
+struct name_slot {
+    char name[48];
+    uint8_t mac[6];
+    time_t ts;
+    int used;
+    int is_query;
+};
+
+struct ra_router {
+    uint8_t mac[6];
+    int used;
+};
+
+struct local_mac {
+    uint8_t mac[6];
+    time_t ts;
+    int used;
+};
+
+struct clear_slot {
+    uint32_t ip;
+    uint16_t port;
+    int used;
 };
 
 struct ids_state {
@@ -297,6 +373,38 @@ struct ids_state {
     struct ta_model ta_model;
     int ta_full_warned;
 
+    uint8_t host_mac[6];
+    int have_host_mac;
+    time_t last_gw_probe;
+    int gw_reply_since_probe;
+    int gw_misses;
+    int gateway_down;
+
+    struct service_rec services[IDS_MAX_SERVICES];
+    int services_full_warned;
+
+    char notify_host[128];
+    char notify_path[160];
+    int notify_port;
+    int notify_on;
+    int notify_fail_logged;
+    uint64_t notify_failures;
+    struct notify_job notify_q[IDS_NOTIFY_QUEUE];
+    int notify_head;
+    int notify_count;
+
+    uint32_t dark_ip;
+    int have_dark;
+    char bad_names[IDS_BAD_NAMES][IDS_BAD_NAME_LEN];
+    int nbad_names;
+
+    struct name_slot names[IDS_NAME_SLOTS];
+    struct ra_router ra_routers[IDS_RA_ROUTERS];
+    int nra;
+    struct local_mac local_macs[IDS_LOCAL_SLOTS];
+    struct clear_slot clear_seen[IDS_CLEAR_SLOTS];
+    int clear_full_warned;
+
     sqlite3 *db;
     sqlite3_stmt *ins_packet;
     sqlite3_stmt *ins_alert;
@@ -354,6 +462,8 @@ void db_log_packet(struct ids_state *st, time_t ts, const char *op,
 int db_save_device(struct ids_state *st, const struct device *d);
 int db_load_devices(struct ids_state *st);
 void db_log_dns(struct ids_state *st, time_t ts, uint32_t src, const char *qname);
+void db_log_event(struct ids_state *st, time_t ts, uint32_t ip, const char *kind, const char *message);
+void db_save_service(struct ids_state *st, const struct service_rec *svc);
 void db_maintenance(struct ids_state *st, time_t now);
 int db_scalar(struct ids_state *st, const char *sql);
 void db_flush_flows(struct ids_state *st);
@@ -366,6 +476,10 @@ void inventory_counts(const struct ids_state *st, time_t now, int *total, int *o
 void inventory_flush(struct ids_state *st);
 int inventory_set_hostname_mac(struct ids_state *st, const uint8_t *mac,
                                const char *hostname, time_t now);
+int inventory_set_watched(struct ids_state *st, uint32_t ip, int watched);
+int inventory_add_service(struct ids_state *st, uint32_t ip, const uint8_t *mac,
+                          const char *name, const char *stype, unsigned port,
+                          time_t now, int log_event);
 
 int alert_emit(struct ids_state *st, int type, uint32_t key, const char *msg, time_t ts);
 
@@ -385,6 +499,27 @@ void mdns_handle(struct ids_state *st, const uint8_t *eth_src, uint32_t src_ip,
                  const uint8_t *payload, size_t len, time_t now);
 void flow_handle(struct ids_state *st, const struct ip_view *ip, time_t now);
 void traffic_analyze(struct ids_state *st, const struct ip_view *ip, time_t now);
+
+void presence_tick(struct ids_state *st, time_t now);
+void presence_on_gateway_reply(struct ids_state *st, time_t now);
+void presence_note_seen(struct ids_state *st, struct device *d, time_t now);
+int presence_build_probe(uint8_t *out, size_t cap, const uint8_t src_mac[6], uint32_t tpa);
+int read_iface_mac(const char *iface, uint8_t mac[6]);
+
+void ssdp_handle(struct ids_state *st, const uint8_t *eth_src, uint32_t src_ip,
+                 const uint8_t *payload, size_t len, time_t now);
+
+void ra_handle(struct ids_state *st, const struct frame_view *fv, time_t now);
+void note_local_mac(struct ids_state *st, const uint8_t mac[6], time_t now);
+void names_handle(struct ids_state *st, const uint8_t *eth_src, uint32_t src_ip,
+                  const uint8_t *payload, size_t len, time_t now, int nbns);
+int badname_load(struct ids_state *st, const char *path);
+int badname_match(const struct ids_state *st, const char *qname);
+int name_is_wpad(const char *qname);
+
+int notify_set_url(struct ids_state *st, const char *url);
+void notify_enqueue(struct ids_state *st, const char *type, const char *message, time_t ts);
+void notify_drain(struct ids_state *st);
 
 int frame_parse(int linktype, const uint8_t *frame, size_t caplen, struct frame_view *out);
 int ipv4_parse(const uint8_t *p, size_t len, struct ip_view *out);
@@ -411,6 +546,7 @@ int metrics_format(const struct ids_state *st, struct buf *b);
 
 void ids_usage(const char *prog);
 int cmd_devices(int argc, char **argv);
+int cmd_watch(int argc, char **argv, int on);
 int cmd_run(int argc, char **argv);
 
 #endif

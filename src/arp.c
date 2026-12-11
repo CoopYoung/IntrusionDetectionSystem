@@ -69,6 +69,17 @@ void arp_handle(struct ids_state *st, const struct frame_view *fv, time_t now) {
     if (op == 1) {
         if (ip_is_host(tpa))
             note_request(st, tpa, now);
+        if (st->have_dark && tpa == st->dark_ip) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "ARP who-has for dark address %s from %s", tpa_s, sha_s);
+            alert_emit(st, ALERT_DARK_PROBE, tpa ^ mac_key(sha), msg, now);
+        } else if (!ids_in_learning(st, now) && ip_is_host(tpa) &&
+                   tpa != st->gateway_ip && !inventory_find(st, tpa) &&
+                   !(st->have_gateway_mac && mac_equal(sha, st->gateway_mac))) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "ARP who-has for unknown %s from %s", tpa_s, sha_s);
+            alert_emit(st, ALERT_DARK_PROBE, tpa ^ mac_key(sha), msg, now);
+        }
         if (!mac_is_zero(sha) &&
             sweep_hit(st->arp_sweeps, IDS_SWEEP_SLOTS, sha, now,
                       IDS_SWEEP_WINDOW_SEC, IDS_ARP_SWEEP_MIN)) {
@@ -119,6 +130,9 @@ void arp_handle(struct ids_state *st, const struct frame_view *fv, time_t now) {
             snprintf(msg, sizeof(msg), "New device %s at %s", spa_s, sha_s);
         alert_emit(st, ALERT_NEW_DEVICE, spa, msg, now);
     }
+
+    if (op == 2 && gateway && !gateway_bad)
+        presence_on_gateway_reply(st, now);
 
     int learning = ids_in_learning(st, now);
     if (grat && (!learning || conflict || gateway_bad)) {

@@ -77,14 +77,16 @@ int cmd_run(int argc, char **argv) {
     struct ids_state *st = ids_state_new();
     char err[PCAP_ERRBUF_SIZE];
     int opt;
-    const char *bcast_filter = "arp or (udp port 67 or udp port 68 or udp port 5353)";
+    const char *bcast_filter =
+        "arp or (udp port 67 or udp port 68 or udp port 5353 or udp port 1900 or "
+        "udp port 5355 or udp port 137) or (icmp6 and ip6[40] == 134)";
     const char *flow_filter = "ip";
-    const char *both_filter = "arp or ip";
+    const char *both_filter = "arp or ip or ip6";
     struct cap_ctx primary, secondary;
     if (!st)
         return 1;
     optind = 1;
-    while ((opt = getopt(argc, argv, "i:m:d:t:g:G:b:p:T:w:r:h")) != -1) {
+    while ((opt = getopt(argc, argv, "i:m:d:t:g:G:b:p:T:w:r:N:D:B:h")) != -1) {
         switch (opt) {
         case 'i': copy_opt(st->iface, sizeof(st->iface), optarg); break;
         case 'm': copy_opt(st->mirror_iface, sizeof(st->mirror_iface), optarg); break;
@@ -114,6 +116,27 @@ int cmd_run(int argc, char **argv) {
         case 'T': copy_opt(st->token, sizeof(st->token), optarg); break;
         case 'w': copy_opt(st->dashboard_dir, sizeof(st->dashboard_dir), optarg); break;
         case 'r': copy_opt(st->ring_dir, sizeof(st->ring_dir), optarg); break;
+        case 'N':
+            if (notify_set_url(st, optarg) != 0) {
+                fprintf(stderr, "Invalid notify URL (use http://host:port/path): %s\n", optarg);
+                ids_state_free(st);
+                return 1;
+            }
+            break;
+        case 'D':
+            if (!parse_ip(optarg, &st->dark_ip) || !ip_is_host(st->dark_ip)) {
+                fprintf(stderr, "Invalid dark address: %s\n", optarg);
+                ids_state_free(st);
+                return 1;
+            }
+            st->have_dark = 1;
+            break;
+        case 'B':
+            if (badname_load(st, optarg) != 0) {
+                ids_state_free(st);
+                return 1;
+            }
+            break;
         default:
             ids_usage(argv[0]);
             ids_state_free(st);
@@ -190,6 +213,10 @@ int cmd_run(int argc, char **argv) {
     }
     if (st->mirror_iface[0])
         fprintf(stderr, "mirror interface %s\n", st->mirror_iface);
+    if (read_iface_mac(st->iface, st->host_mac) == 0)
+        st->have_host_mac = 1;
+    if (st->notify_on)
+        fprintf(stderr, "notify http://%s:%d%s\n", st->notify_host, st->notify_port, st->notify_path);
     fprintf(stderr,
             "WiFi client mode sees broadcasts and this host's traffic. "
             "Other devices' TCP and UDP need a mirror or inline port (-m).\n");
@@ -252,18 +279,21 @@ int cmd_run(int argc, char **argv) {
             st->last_flow_flush = now;
         }
         refresh_drops(st);
+        presence_tick(st, now);
+        notify_drain(st);
         if (now - st->last_heartbeat >= IDS_HEARTBEAT_SEC) {
             int total = 0, online = 0;
             uint64_t alerts = 0;
             inventory_counts(st, now, &total, &online);
             for (int i = 0; i < ALERT_TYPE_COUNT; i++)
                 alerts += st->stats.alerts[i];
-            fprintf(stderr, "idsd: up=%llds packets=%llu devices=%d online=%d alerts=%llu drops=%llu\n",
+            fprintf(stderr, "idsd: up=%llds packets=%llu devices=%d online=%d alerts=%llu drops=%llu gateway=%s\n",
                     (long long)(now - st->stats.start),
                     (unsigned long long)st->stats.packets,
                     total, online,
                     (unsigned long long)alerts,
-                    (unsigned long long)st->stats.drops);
+                    (unsigned long long)st->stats.drops,
+                    !st->gateway_ip ? "unset" : (st->gateway_down ? "down" : "up"));
             st->last_heartbeat = now;
         }
     }
@@ -280,6 +310,10 @@ int main(int argc, char **argv) {
     if (argc >= 2 && argv[1][0] != '-') {
         if (strcmp(argv[1], "devices") == 0)
             return cmd_devices(argc - 1, argv + 1);
+        if (strcmp(argv[1], "watch") == 0)
+            return cmd_watch(argc - 1, argv + 1, 1);
+        if (strcmp(argv[1], "unwatch") == 0)
+            return cmd_watch(argc - 1, argv + 1, 0);
         ids_usage(argv[0]);
         return 1;
     }
