@@ -7,7 +7,10 @@ const badTypes = new Set([
   "ROGUE_DHCP",
   "ARP_SWEEP",
   "DHCP_SWEEP",
-  "SYN_SCAN"
+  "SYN_SCAN",
+  "SYN_FLOOD",
+  "PORT_SCAN",
+  "ANOMALY"
 ]);
 
 function esc(s) {

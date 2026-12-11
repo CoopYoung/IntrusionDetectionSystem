@@ -80,6 +80,9 @@ Open `http://<chip>:8080/` for the dashboard. If you set `-T`, open `http://<chi
 - `SYN_SCAN` — many ports or many hosts from one source on the mirror interface
 - `NEW_LISTENER` — a host sends a SYN-ACK for a service not seen during the learn window
 - `DNS_QUERY` — a DNS question on the mirror interface (every name is stored; the alert itself cools down per client)
+- `SYN_FLOOD` — a TCP flow of SYN packets faster than 100 per second
+- `PORT_SCAN` — a TCP flow of small packets (under 100 bytes) faster than 50 per second
+- `ANOMALY` — packet size, packet rate, or byte rate is far from the first 30 quiet TCP samples on the mirror path
 
 The mirror path stores header-only flows (addresses, ports, protocol, bytes, timestamps), not payloads. Each alert also writes a few seconds of frames from a fixed RAM ring to `/var/lib/ids/rings/`. The directory keeps a capped number of those files.
 

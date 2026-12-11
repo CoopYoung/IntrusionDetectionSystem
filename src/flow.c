@@ -235,4 +235,7 @@ void flow_handle(struct ids_state *st, const struct ip_view *ip, time_t now) {
 
     if ((is_udp || is_tcp) && (sport == 53 || dport == 53))
         note_dns(st, ip->src, payload, payload_len, is_tcp, now);
+
+    if (is_tcp)
+        traffic_analyze(st, ip, now);
 }

@@ -18,6 +18,11 @@
 #define IDS_DHCP_SERVERS 16
 #define IDS_SCAN_PORTS 32
 #define IDS_SCAN_HOSTS 32
+#define IDS_TA_FLOWS 256
+#define IDS_TA_MIN_SAMPLES 30
+#define IDS_SYN_FLOOD_RATE 100.0
+#define IDS_PORT_SCAN_RATE 50.0
+#define IDS_PORT_SCAN_SIZE 100
 
 #define IDS_STALE_SEC 300
 #define IDS_COOLDOWN_SEC 60
@@ -61,6 +66,9 @@ enum {
     ALERT_SYN_SCAN,
     ALERT_NEW_LISTENER,
     ALERT_DNS_QUERY,
+    ALERT_SYN_FLOOD,
+    ALERT_PORT_SCAN,
+    ALERT_ANOMALY,
     ALERT_TYPE_COUNT
 };
 
@@ -155,6 +163,25 @@ struct listener {
     uint16_t port;
     int used;
     int alerted;
+};
+
+struct ta_flow {
+    uint32_t src;
+    uint32_t dst;
+    uint16_t sport;
+    uint16_t dport;
+    uint32_t packets;
+    uint64_t bytes;
+    time_t start;
+    time_t last;
+    int used;
+};
+
+/* Online mean and second moment for packet size, packet rate, and byte rate. */
+struct ta_model {
+    unsigned samples;
+    double mean[3];
+    double m2[3];
 };
 
 struct ring_slot {
@@ -266,6 +293,10 @@ struct ids_state {
     int nlisteners;
     int listeners_full_warned;
 
+    struct ta_flow ta_flows[IDS_TA_FLOWS];
+    struct ta_model ta_model;
+    int ta_full_warned;
+
     sqlite3 *db;
     sqlite3_stmt *ins_packet;
     sqlite3_stmt *ins_alert;
@@ -353,6 +384,7 @@ void dhcp_handle(struct ids_state *st, const uint8_t *eth_src,
 void mdns_handle(struct ids_state *st, const uint8_t *eth_src, uint32_t src_ip,
                  const uint8_t *payload, size_t len, time_t now);
 void flow_handle(struct ids_state *st, const struct ip_view *ip, time_t now);
+void traffic_analyze(struct ids_state *st, const struct ip_view *ip, time_t now);
 
 int frame_parse(int linktype, const uint8_t *frame, size_t caplen, struct frame_view *out);
 int ipv4_parse(const uint8_t *p, size_t len, struct ip_view *out);

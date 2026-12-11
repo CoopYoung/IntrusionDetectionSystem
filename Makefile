@@ -21,7 +21,7 @@ HOST_MULTIARCH := $(shell $(HOST_CC) -print-multiarch 2>/dev/null)
 # -dev packages ship an unversioned libpcap.so. A runtime-only install still
 # has the SONAME, which gcc accepts as an input file.
 host_lib = $(firstword $(wildcard /usr/lib/$(HOST_MULTIARCH)/$(1).so /usr/lib/$(HOST_MULTIARCH)/$(1).so.*))
-HOST_LDLIBS := $(call host_lib,libpcap) $(call host_lib,libsqlite3) -lpthread
+HOST_LDLIBS := $(call host_lib,libpcap) $(call host_lib,libsqlite3) -lpthread -lm
 
 SRC := \
 	src/util.c \
@@ -33,6 +33,7 @@ SRC := \
 	src/arp.c \
 	src/dhcp.c \
 	src/flow.c \
+	src/traffic_analysis.c \
 	src/decode.c \
 	src/ring.c \
 	src/http.c \
@@ -42,7 +43,7 @@ SRC := \
 LIB_SRC := $(filter-out src/main.c,$(SRC))
 
 CFLAGS  := -Wall -Wextra -O2 -std=gnu11 -D_GNU_SOURCE -Iinclude
-LDFLAGS := -lpcap -lsqlite3 -lpthread
+LDFLAGS := -lpcap -lsqlite3 -lpthread -lm
 
 TARGET        := idsd
 TARGET_STATIC := idsd.static

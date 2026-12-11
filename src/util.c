@@ -303,7 +303,10 @@ const char *alert_type_name(int type) {
         "DHCP_SWEEP",
         "SYN_SCAN",
         "NEW_LISTENER",
-        "DNS_QUERY"
+        "DNS_QUERY",
+        "SYN_FLOOD",
+        "PORT_SCAN",
+        "ANOMALY"
     };
     if (type < 0 || type >= ALERT_TYPE_COUNT)
         return "UNKNOWN";

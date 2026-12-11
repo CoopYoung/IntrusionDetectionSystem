@@ -723,6 +723,66 @@ static void test_sll_and_mismatch(void) {
     ids_state_free(st);
 }
 
+static void test_traffic_analysis(void) {
+    struct ids_state *st = fresh();
+    uint8_t frame[1600];
+    uint8_t body[1360];
+    time_t now = time(NULL);
+    size_t n;
+    CHECK(st != NULL);
+    memset(body, 0, sizeof(body));
+
+    for (int i = 0; i < 10; i++) {
+        n = build_l4(frame, 6, "02:00:00:00:00:09", "02:00:00:00:00:0a",
+                     "10.50.0.9", "10.50.0.10", 41000, 80, 0x02, NULL, 0);
+        feed(st, frame, n, now, 0, 1);
+    }
+    CHECK(st->stats.alerts[ALERT_SYN_FLOOD] == 0);
+    CHECK(st->stats.alerts[ALERT_PORT_SCAN] == 0);
+
+    for (int i = 10; i < 51; i++) {
+        n = build_l4(frame, 6, "02:00:00:00:00:09", "02:00:00:00:00:0a",
+                     "10.50.0.9", "10.50.0.10", 41000, 80, 0x02, NULL, 0);
+        feed(st, frame, n, now, 0, 1);
+    }
+    CHECK(st->stats.alerts[ALERT_PORT_SCAN] == 1);
+    CHECK(st->stats.alerts[ALERT_SYN_FLOOD] == 0);
+    CHECK(db_scalar(st,
+                    "SELECT COUNT(*) FROM alerts WHERE type='PORT_SCAN' "
+                    "AND message LIKE '%confidence%' AND message LIKE '%window%'") == 1);
+
+    for (int i = 51; i < 101; i++) {
+        n = build_l4(frame, 6, "02:00:00:00:00:09", "02:00:00:00:00:0a",
+                     "10.50.0.9", "10.50.0.10", 41000, 80, 0x02, NULL, 0);
+        feed(st, frame, n, now, 0, 1);
+    }
+    CHECK(st->stats.alerts[ALERT_SYN_FLOOD] == 1);
+    CHECK(st->stats.alerts[ALERT_PORT_SCAN] == 1);
+    ids_state_free(st);
+
+    st = fresh();
+    CHECK(st != NULL);
+    for (int i = 0; i < IDS_TA_MIN_SAMPLES; i++) {
+        n = build_l4(frame, 6, "02:00:00:00:00:0b", "02:00:00:00:00:0c",
+                     "10.50.0.11", "10.50.0.12", 42000, 443, 0x10, body, 160);
+        feed(st, frame, n, now + i, 0, 1);
+    }
+    CHECK(st->stats.alerts[ALERT_ANOMALY] == 0);
+    CHECK(st->stats.alerts[ALERT_SYN_FLOOD] == 0);
+    CHECK(st->stats.alerts[ALERT_PORT_SCAN] == 0);
+
+    n = build_l4(frame, 6, "02:00:00:00:00:0b", "02:00:00:00:00:0c",
+                 "10.50.0.11", "10.50.0.12", 42000, 443, 0x10, body, 1360);
+    feed(st, frame, n, now + IDS_TA_MIN_SAMPLES, 0, 1);
+    CHECK(st->stats.alerts[ALERT_ANOMALY] == 1);
+    CHECK(st->stats.alerts[ALERT_SYN_FLOOD] == 0);
+    CHECK(st->stats.alerts[ALERT_PORT_SCAN] == 0);
+    CHECK(db_scalar(st,
+                    "SELECT COUNT(*) FROM alerts WHERE type='ANOMALY' "
+                    "AND message LIKE '%confidence%' AND message LIKE '%window%'") == 1);
+    ids_state_free(st);
+}
+
 int main(void) {
     test_oui_and_names();
     test_learning_and_conflict();
@@ -734,6 +794,7 @@ int main(void) {
     test_purge_http_ring();
     test_cli_devices();
     test_sll_and_mismatch();
+    test_traffic_analysis();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
