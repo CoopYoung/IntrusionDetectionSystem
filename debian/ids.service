@@ -1,0 +1,14 @@
+[Unit]
+Description=CHIP network intrusion detection
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /var/lib/ids/rings /usr/local/share/ids/dashboard
+ExecStart=/usr/local/bin/idsd -i wlan0 -d /var/lib/ids/ids.db -w /usr/local/share/ids/dashboard
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

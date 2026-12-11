@@ -1,0 +1,6 @@
+idsd
+idsd.static
+test_ids
+*.db
+*.db-wal
+*.db-shm

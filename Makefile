@@ -1,72 +1,113 @@
-# Cross-compile ARP IDS for Next Thing CHIP (ARMv7 hard-float / armhf)
+# Cross-compile the IDS for a Next Thing CHIP (ARMv7 hard-float / armhf).
 #
 # Host requirements (Ubuntu/Debian):
 #   sudo apt install gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
-#   # For dynamic linking against target libs (optional):
 #   sudo dpkg --add-architecture armhf
 #   sudo apt update
 #   sudo apt install libpcap-dev:armhf libsqlite3-dev:armhf
 #
-# Usage:
 #   make                  # dynamic armhf binary
 #   make static           # fully static binary (recommended for scp)
+#   make native           # host binary, for a local smoke test
+#   make test             # parser and detector tests on the host
 #   make scp HOST=chip@192.168.1.50
 #   make clean
 
 CROSS_COMPILE ?= arm-linux-gnueabihf-
 CC            := $(CROSS_COMPILE)gcc
 STRIP         := $(CROSS_COMPILE)strip
+HOST_CC       ?= gcc
+HOST_MULTIARCH := $(shell $(HOST_CC) -print-multiarch 2>/dev/null)
+# -dev packages ship an unversioned libpcap.so. A runtime-only install still
+# has the SONAME, which gcc accepts as an input file.
+host_lib = $(firstword $(wildcard /usr/lib/$(HOST_MULTIARCH)/$(1).so /usr/lib/$(HOST_MULTIARCH)/$(1).so.*))
+HOST_LDLIBS := $(call host_lib,libpcap) $(call host_lib,libsqlite3) -lpthread
 
-SRC           := arp_ids.c
-TARGET        := arp_ids
-TARGET_STATIC := arp_ids.static
+SRC := \
+	src/util.c \
+	src/db.c \
+	src/inventory.c \
+	src/alerts.c \
+	src/oui.c \
+	src/dns.c \
+	src/arp.c \
+	src/dhcp.c \
+	src/flow.c \
+	src/decode.c \
+	src/ring.c \
+	src/http.c \
+	src/cli.c \
+	src/main.c
 
-CFLAGS        := -Wall -Wextra -O2 -std=gnu11 -D_GNU_SOURCE
-LDFLAGS       := -lpcap -lsqlite3
+LIB_SRC := $(filter-out src/main.c,$(SRC))
 
-# Static build needs the static libs. On Ubuntu these come from the :armhf packages
-# or you can point STATIC_LIBS at a sysroot you built yourself.
-STATIC_CFLAGS := $(CFLAGS)
-STATIC_LDFLAGS := -static -lpcap -lsqlite3 -lpthread -ldl -lm
+CFLAGS  := -Wall -Wextra -O2 -std=gnu11 -D_GNU_SOURCE -Iinclude
+LDFLAGS := -lpcap -lsqlite3 -lpthread
 
-.PHONY: all static clean scp help
+TARGET        := idsd
+TARGET_STATIC := idsd.static
+TEST_BIN      := test_ids
+
+# Debian's static libpcap is built with dbus and systemd.
+STATIC_LDFLAGS := -static -lpcap -ldbus-1 -lsystemd -lsqlite3 -lpthread -ldl -lm
+
+.PHONY: all static native test clean scp help
 
 all: $(TARGET)
 
 static: $(TARGET_STATIC)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+$(TARGET): $(SRC) include/ids.h
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
 	$(STRIP) $@
 	@echo "Built dynamic armhf binary: $@"
-	@file $@
+	@file $@ || true
 
-$(TARGET_STATIC): $(SRC)
-	$(CC) $(STATIC_CFLAGS) -o $@ $< $(STATIC_LDFLAGS)
+$(TARGET_STATIC): $(SRC) include/ids.h
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(STATIC_LDFLAGS)
 	$(STRIP) $@
 	@echo "Built static armhf binary: $@"
-	@file $@
+	@file $@ || true
 	@ls -lh $@
 
-# Convenience target: scp the (static preferred) binary
-# Usage: make scp HOST=chip@192.168.1.50
+native: $(SRC) include/ids.h
+	$(HOST_CC) $(CFLAGS) -o $(TARGET) $(SRC) $(HOST_LDLIBS)
+	@echo "Built host binary: $(TARGET)"
+
+$(TEST_BIN): $(LIB_SRC) tests/test_ids.c include/ids.h
+	$(HOST_CC) $(CFLAGS) -o $@ $(LIB_SRC) tests/test_ids.c $(HOST_LDLIBS)
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+# Usage: make scp HOST=user@chip-ip
 scp: static
 	@if [ -z "$(HOST)" ]; then \
 		echo "Usage: make scp HOST=user@chip-ip"; \
 		exit 1; \
 	fi
-	scp $(TARGET_STATIC) $(HOST):/tmp/arp_ids
-	@echo "Binary copied to $(HOST):/tmp/arp_ids"
-	@echo "On the CHIP run: sudo mv /tmp/arp_ids /usr/local/bin/arp_ids && sudo chmod 755 /usr/local/bin/arp_ids"
+	scp $(TARGET_STATIC) $(HOST):/tmp/idsd
+	scp debian/ids.service $(HOST):/tmp/ids.service
+	scp -r dashboard $(HOST):/tmp/ids-dashboard
+	@echo "Copied binary, unit, and dashboard to $(HOST)"
+	@echo "On the CHIP:"
+	@echo "  sudo mv /tmp/idsd /usr/local/bin/idsd && sudo chmod 755 /usr/local/bin/idsd"
+	@echo "  sudo mkdir -p /var/lib/ids/rings /usr/local/share/ids"
+	@echo "  sudo rm -rf /usr/local/share/ids/dashboard && sudo mv /tmp/ids-dashboard /usr/local/share/ids/dashboard"
+	@echo "  sudo mv /tmp/ids.service /etc/systemd/system/ids.service"
+	@echo "  sudo systemctl daemon-reload && sudo systemctl enable --now ids.service"
+	@echo "Re-copying the dashboard: remove /tmp/ids-dashboard on the CHIP first."
 
 clean:
-	rm -f $(TARGET) $(TARGET_STATIC)
+	rm -f $(TARGET) $(TARGET_STATIC) $(TEST_BIN)
 
 help:
 	@echo "Targets:"
-	@echo "  make            - build dynamic armhf binary"
-	@echo "  make static     - build fully static armhf binary (best for scp)"
-	@echo "  make scp HOST=user@ip  - build static and scp it to the CHIP"
+	@echo "  make                  - dynamic armhf binary ($(TARGET))"
+	@echo "  make static           - static armhf binary ($(TARGET_STATIC))"
+	@echo "  make native           - host binary"
+	@echo "  make test             - host unit tests"
+	@echo "  make scp HOST=user@ip - static binary, systemd unit, and dashboard"
 	@echo "  make clean"
 	@echo ""
-	@echo "Override toolchain with: make CROSS_COMPILE=/path/to/arm-linux-gnueabihf-"
+	@echo "Override the toolchain with: make CROSS_COMPILE=/path/to/arm-linux-gnueabihf-"
